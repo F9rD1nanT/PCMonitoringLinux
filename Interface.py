@@ -1,11 +1,21 @@
+import asyncio
 import logging
 from collections import deque
+from concurrent.futures import Future
 from datetime import datetime
+from inspect import signature
 from math import ceil, floor
 from queue import Empty, Queue
 from socket import AF_INET, AF_INET6
 from threading import Thread
 from time import monotonic
+
+from dbus_next.aio.message_bus import MessageBus
+from dbus_next.constants import MessageType, PropertyAccess
+from dbus_next.errors import DBusError
+from dbus_next.message import Message
+from dbus_next.service import ServiceInterface, dbus_property, method
+from dbus_next.signature import Variant
 
 try:
     import tkinter as tk
@@ -32,6 +42,223 @@ AUTOMATIC = "Автовыбор"
 PLOT_BACKGROUND = "#273136"
 GRID = "#435057"
 HISTORY_SECONDS = 90
+
+
+TRAY_WATCHER = "org.kde.StatusNotifierWatcher"
+TRAY_WATCHER_PATH = "/StatusNotifierWatcher"
+TRAY_ITEM_PATH = "/StatusNotifierItem"
+TRAY_MENU_PATH = "/MenuBar"
+TRAY_ICON = "utilities-system-monitor"
+
+
+def dbus_signature(*input_types, output=""):
+    # dbus-next читает сигнатуры из аннотаций. Передаём ему строки D-Bus
+    # при регистрации, сохраняя обычные типы Python для редактора.
+    def apply(function):
+        parameters = tuple(signature(function).parameters)[1:]  # Пропускаем self.
+        annotations = dict(zip(parameters, input_types, strict=True))
+        if output:
+            annotations["return"] = output
+        function.__annotations__ = annotations
+        return function
+
+    return apply
+
+
+class TrayItem(ServiceInterface):
+    """Значок StatusNotifierItem, который рисует сама панель Plasma."""
+
+    def __init__(self, actions):
+        super().__init__("org.kde.StatusNotifierItem")
+        self.actions = actions
+
+    @dbus_property(access=PropertyAccess.READ)
+    @dbus_signature(output="s")
+    def Category(self) -> str:
+        return "ApplicationStatus"
+
+    @dbus_property(access=PropertyAccess.READ)
+    @dbus_signature(output="s")
+    def Id(self) -> str:
+        return "pcmonitoringlinux"
+
+    @dbus_property(access=PropertyAccess.READ)
+    @dbus_signature(output="s")
+    def Title(self) -> str:
+        return "PCMonitoringLinux"
+
+    @dbus_property(access=PropertyAccess.READ)
+    @dbus_signature(output="s")
+    def Status(self) -> str:
+        return "Active"
+
+    @dbus_property(access=PropertyAccess.READ)
+    @dbus_signature(output="s")
+    def IconName(self) -> str:
+        return TRAY_ICON
+
+    @dbus_property(access=PropertyAccess.READ)
+    @dbus_signature(output="(sa(iiay)ss)")
+    def ToolTip(self):
+        return [TRAY_ICON, [], "PCMonitoringLinux", "Системный монитор"]
+
+    @dbus_property(access=PropertyAccess.READ)
+    @dbus_signature(output="b")
+    def ItemIsMenu(self) -> bool:
+        return False
+
+    @dbus_property(access=PropertyAccess.READ)
+    @dbus_signature(output="o")
+    def Menu(self) -> str:
+        return TRAY_MENU_PATH
+
+    @method()
+    @dbus_signature("i", "i")
+    def Activate(self, x: int, y: int) -> None:
+        self.actions.put("show")
+
+
+class TrayMenu(ServiceInterface):
+    """Статическое меню DBusMenu. Действия выполняет поток Tk."""
+
+    labels = {1: "Show", 2: "Hide", 3: "Exit"}
+
+    def __init__(self, actions):
+        super().__init__("com.canonical.dbusmenu")
+        self.actions = actions
+        self.items = {0: {"children-display": Variant("s", "submenu")}}
+        self.items.update({
+            item: {"label": Variant("s", label), "enabled": Variant("b", True), "visible": Variant("b", True)}
+            for item, label in self.labels.items()
+        })
+
+    @dbus_property(access=PropertyAccess.READ)
+    @dbus_signature(output="u")
+    def Version(self) -> int:
+        return 3
+
+    def item_properties(self, item, names):
+        properties = self.items[item]
+        return {name: value for name, value in properties.items() if not names or name in names}
+
+    @method()
+    @dbus_signature("i", "i", "as", output="u(ia{sv}av)")
+    def GetLayout(self, parent_id: int, depth: int, names: list[str]):
+        if parent_id not in self.items:
+            raise DBusError("org.freedesktop.DBus.Error.InvalidArgs", "Unknown menu item")
+        children = [
+            Variant("(ia{sv}av)", [item, self.item_properties(item, names), []])
+            for item in self.labels
+        ] if parent_id == 0 and depth != 0 else []
+        return [1, [parent_id, self.item_properties(parent_id, names), children]]
+
+    @method()
+    @dbus_signature("ai", "as", output="a(ia{sv})")
+    def GetGroupProperties(self, ids: list[int], names: list[str]):
+        return [[item, self.item_properties(item, names)] for item in (ids or self.items) if item in self.items]
+
+    @method()
+    @dbus_signature("i", output="b")
+    def AboutToShow(self, item: int) -> bool:
+        return False
+
+    def send_action(self, item, event):
+        if event == "clicked" and item in self.labels:
+            self.actions.put(self.labels[item].lower())
+
+    @method()
+    @dbus_signature("i", "s", "v", "u")
+    def Event(self, item: int, event: str, data: Variant, timestamp: int) -> None:
+        self.send_action(item, event)
+
+    @method()
+    @dbus_signature("a(isvu)", output="ai")
+    def EventGroup(self, events: list[tuple[int, str, Variant, int]]) -> list[int]:
+        for item, event, _, _ in events:
+            self.send_action(item, event)
+        return [item for item, _, _, _ in events if item not in self.items]
+
+
+async def maintain_tray_registration(bus, actions):
+    changed = asyncio.Event()
+    dbus = "org.freedesktop.DBus"
+    watcher_events = ("StatusNotifierHostRegistered", "StatusNotifierHostUnregistered")
+
+    def watcher_changed(message):
+        # После перезапуска панели может понадобиться заново зарегистрировать значок.
+        if message.message_type != MessageType.SIGNAL:
+            return
+        if message.interface == dbus and message.member == "NameOwnerChanged" and message.body[0] == TRAY_WATCHER:
+            actions.put("tray-unavailable")
+            changed.set()
+        elif message.interface == TRAY_WATCHER and message.member in watcher_events:
+            changed.set()
+
+    bus.add_message_handler(watcher_changed)
+    rules = (
+        f"type='signal',sender='{dbus}',interface='{dbus}',member='NameOwnerChanged',arg0='{TRAY_WATCHER}'",
+        f"type='signal',sender='{TRAY_WATCHER}',interface='{TRAY_WATCHER}',path='{TRAY_WATCHER_PATH}'",
+    )
+    for rule in rules:
+        reply = await asyncio.wait_for(bus.call(Message(
+            destination=dbus, path="/org/freedesktop/DBus", interface=dbus, member="AddMatch",
+            signature="s", body=[rule],
+        )), timeout=3)
+        if reply.message_type == MessageType.ERROR:
+            raise DBusError(reply.error_name, reply.body[0])
+
+    changed.set()
+    while True:
+        await changed.wait()
+        changed.clear()
+        reply = await asyncio.wait_for(bus.call(Message(
+            destination=TRAY_WATCHER, path=TRAY_WATCHER_PATH, interface=TRAY_WATCHER,
+            member="RegisterStatusNotifierItem", signature="s", body=[TRAY_ITEM_PATH],
+        )), timeout=3)
+        available = False
+        if reply.message_type == MessageType.METHOD_RETURN:
+            reply = await asyncio.wait_for(bus.call(Message(
+                destination=TRAY_WATCHER, path=TRAY_WATCHER_PATH, interface="org.freedesktop.DBus.Properties",
+                member="GetAll", signature="s", body=[TRAY_WATCHER],
+            )), timeout=3)
+            if reply.message_type == MessageType.METHOD_RETURN:
+                properties = reply.body[0]
+                available = (
+                    properties["IsStatusNotifierHostRegistered"].value
+                    and bus.unique_name + TRAY_ITEM_PATH in properties["RegisteredStatusNotifierItems"].value
+                )
+        if not changed.is_set():
+            actions.put("tray-available" if available else "tray-unavailable")
+
+
+async def serve_tray(actions, stopped):
+    bus = MessageBus()
+    await asyncio.wait_for(bus.connect(), timeout=3)
+    bus.export(TRAY_ITEM_PATH, TrayItem(actions))
+    bus.export(TRAY_MENU_PATH, TrayMenu(actions))
+    disconnected = asyncio.create_task(bus.wait_for_disconnect())
+    registration = asyncio.create_task(maintain_tray_registration(bus, actions))
+    try:
+        done, _ = await asyncio.wait(
+            (registration, disconnected, asyncio.wrap_future(stopped)),
+            return_when=asyncio.FIRST_COMPLETED,
+        )
+        for task in done:
+            task.result()
+    finally:
+        registration.cancel()
+        if bus.connected:
+            bus.disconnect()
+        await asyncio.gather(registration, disconnected, return_exceptions=True)
+
+
+def run_tray(actions, stopped):
+    try:
+        asyncio.run(serve_tray(actions, stopped))
+    except Exception as error:
+        logging.warning("Системный трей недоступен: %s", error)
+    finally:
+        actions.put("tray-unavailable")
 
 
 def set_text(widget, text):
@@ -476,6 +703,10 @@ class Dashboard:
         self.root = root
         self.results = deque(maxlen=1)
         self.commands = Queue()
+        self.tray_actions = Queue()
+        self.tray_stopped = Future()
+        self.tray_available = False
+        self.exiting = False
         self.series = {}
         self.hardware = None
         self.data = None
@@ -565,8 +796,13 @@ class Dashboard:
             card.on_expand = self.render_current
             ttk.Button(navigation, text=card.title, style="Navigation.TButton", width=-1,
                        command=lambda selected=card: self.show_card(selected)).pack(side="left", padx=(0, 4))
-        root.protocol("WM_DELETE_WINDOW", self.close)
-        Thread(target=collect_in_background, args=(self.results, self.commands), daemon=True).start()
+        root.protocol("WM_DELETE_WINDOW", self.close_window)
+        self.collector = Thread(target=collect_in_background, args=(self.results, self.commands),
+                                name="pcmonitoringlinux-sensors")
+        self.tray = Thread(target=run_tray, args=(self.tray_actions, self.tray_stopped),
+                           name="pcmonitoringlinux-tray")
+        self.collector.start()
+        self.tray.start()
         self.poll_id = root.after(150, self.poll)
 
     def change_interval(self, event=None):
@@ -600,6 +836,26 @@ class Dashboard:
         self.canvas.yview_scroll(direction * 3, "units")
 
     def poll(self):
+        self.poll_id = None
+        while True:
+            try:
+                action = self.tray_actions.get_nowait()
+            except Empty:
+                break
+            if action == "exit":
+                self.close()
+                return
+            if action == "show":
+                self.show_window()
+            elif action == "hide":
+                self.hide_window()
+            elif action == "tray-available":
+                self.tray_available = True
+            elif action == "tray-unavailable":
+                self.tray_available = False
+                if self.root.state() == "withdrawn":
+                    self.show_window()
+
         try:
             timestamp, hardware, data, sampled_at = self.results.popleft()
         except IndexError:
@@ -612,7 +868,8 @@ class Dashboard:
                 self.data = data
                 self.timestamp = timestamp
                 self.record(data, timestamp)
-                self.render_current()
+                if self.root.state() != "withdrawn":
+                    self.render_current()
                 self.status.configure(text=f"Обновлено в {sampled_at:%H:%M:%S}", style="Status.TLabel")
         self.poll_id = self.root.after(150, self.poll)
 
@@ -749,16 +1006,55 @@ class Dashboard:
             self.series.get("network_upload"), rate
         )
 
-    def close(self):
+    def show_window(self):
+        self.root.deiconify()
+        self.root.lift()
+        self.render_current()
+
+    def hide_window(self):
+        if self.tray_available:
+            self.root.withdraw()
+
+    def close_window(self):
+        if self.tray_available:
+            self.hide_window()
+        else:
+            self.close()
+
+    def stop_workers(self):
+        if self.exiting:
+            return
+        self.exiting = True
         self.commands.put(None)
-        self.root.after_cancel(self.poll_id)
-        self.root.destroy()
+        self.tray_stopped.set_result(None)
+
+    def close(self):
+        if self.exiting:
+            return
+        self.stop_workers()
+        if self.poll_id is not None:
+            self.root.after_cancel(self.poll_id)
+            self.poll_id = None
+        self.root.withdraw()
+        self.finish_close()
+
+    def finish_close(self):
+        # Не блокируем Tk, пока сборщик завершает уже начатый замер.
+        if self.collector.is_alive() or self.tray.is_alive():
+            self.root.after(50, self.finish_close)
+        else:
+            self.root.destroy()
 
 
 def run():
     root = tk.Tk()
-    Dashboard(root)
-    root.mainloop()
+    dashboard = Dashboard(root)
+    try:
+        root.mainloop()
+    finally:
+        dashboard.stop_workers()
+        dashboard.collector.join()
+        dashboard.tray.join()
 
 
 if __name__ == "__main__":
