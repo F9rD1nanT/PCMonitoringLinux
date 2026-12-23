@@ -8,6 +8,7 @@ import time
 previous_recv = None
 previous_sent = None
 previous_time = None
+previous_disk_io = {}
 
 def get_sensor_data():
     """Выполняет один исходный замер для интерфейса."""
@@ -73,12 +74,8 @@ def get_sensor_data():
     # Температура видеокарты AMD
     gpu_temperature = temperature["amdgpu"][0].current if temperature.get("amdgpu") else None
     drm_path = Path("/sys/class/drm")
-    gpu_paths = drm_path.glob("card*/device/gpu_busy_percent")
-    gpu_load = None
-    for i in gpu_paths:
-        gpu_load= int(i.read_text().strip())
-        break
-   
+    gpu_data = get_gpu_data(drm_path)
+    gpu_load = next((gpu["load"] for gpu in gpu_data.values() if gpu["load"] is not None), None)
 
     # ==================== SSD ====================
 
@@ -101,6 +98,7 @@ def get_sensor_data():
 
     disk_read = disk_io.read_bytes if disk_io is not None else None
     disk_write = disk_io.write_bytes if disk_io is not None else None
+    disk_speeds = get_disk_speeds()
 
 
     # ==================== NETWORK ====================
@@ -155,8 +153,11 @@ def get_sensor_data():
 
     # ==================== SYSTEM ====================
 
-    # # Время запуска операционной системы
-    # boot_time = psutil.boot_time()
+    # Время работы операционной системы в секундах
+    try:
+        uptime = max(0, time.time() - psutil.boot_time())
+    except (OSError, NotImplementedError):
+        uptime = None
 
     # mein_command = subprocess.run(args=["lscpu", "--json"], capture_output=True, text=True)
 
@@ -187,6 +188,7 @@ def get_sensor_data():
         "swap_usage": swap_usage,
         "gpu_temperature": gpu_temperature,
         "gpu_load": gpu_load,
+        "gpu_data": gpu_data,
         "nvme_temperature": nvme_temperature,
         "disk_partitions": disk_partitions,
         "disk_total": disk_total,
@@ -195,6 +197,8 @@ def get_sensor_data():
         "disk_usage": disk_usage,
         "disk_read": disk_read,
         "disk_write": disk_write,
+        "disk_speeds": disk_speeds,
+        "uptime": uptime,
         "network_interfaces": network_interfaces,
         "network_stats": network_stats,
         "network_received": network_received,
@@ -210,6 +214,96 @@ def read_dmi_value(path):
         return path.read_text().strip()
     except OSError:
         return None
+
+
+def get_disk_speeds():
+    global previous_disk_io
+
+    # Отключаем компенсацию переполнения psutil, чтобы обнаруживать сброс счётчика.
+    try:
+        disks = psutil.disk_io_counters(perdisk=True, nowrap=False) or {}
+    except (OSError, NotImplementedError):
+        disks = {}
+    time_after = time.monotonic()
+    disk_speeds = {}
+    current_disk_io = {}
+
+    for disk_name, disk in disks.items():
+        read_after = disk.read_bytes
+        write_after = disk.write_bytes
+        read_speed = None
+        write_speed = None
+        if disk_name in previous_disk_io:
+            read_before, write_before, time_before = previous_disk_io[disk_name]
+            elapsed_time = time_after - time_before
+            if elapsed_time > 0:
+                if read_after >= read_before:
+                    read_speed = (read_after - read_before) / elapsed_time
+                if write_after >= write_before:
+                    write_speed = (write_after - write_before) / elapsed_time
+
+        disk_speeds[disk_name] = {"read": read_speed, "write": write_speed}
+        current_disk_io[disk_name] = (read_after, write_after, time_after)
+
+    # Для исчезнувшего накопителя следующий замер снова будет первым.
+    previous_disk_io = current_disk_io
+    return disk_speeds
+
+
+def read_gpu_number(path):
+    value = read_dmi_value(path)
+    try:
+        return int(value) if value is not None else None
+    except ValueError:
+        return None
+
+
+def read_gpu_clock(path):
+    states = read_dmi_value(path) or ""
+    for state in states.splitlines():
+        if state.rstrip().endswith("*"):
+            frequency = state.partition(":")[2].strip().lower().removesuffix("*").strip()
+            if frequency.endswith("mhz"):
+                try:
+                    return float(frequency.removesuffix("mhz"))
+                except ValueError:
+                    continue
+    return None
+
+
+def get_gpu_data(drm_path):
+    gpu_data = {}
+
+    for card in drm_path.glob("card*"):
+        if not card.name[4:].isdigit():
+            continue
+        try:
+            device = (card / "device").resolve(strict=True)
+        except (OSError, RuntimeError):
+            continue
+
+        gpu_temperature = None
+        fan_rpm = None
+        for hwmon in device.glob("hwmon/hwmon*"):
+            if gpu_temperature is None:
+                gpu_temperature = read_gpu_number(hwmon / "temp1_input")
+            if fan_rpm is None:
+                fan_rpm = read_gpu_number(hwmon / "fan1_input")
+
+        vram_total = read_gpu_number(device / "mem_info_vram_total")
+        vram_used = read_gpu_number(device / "mem_info_vram_used")
+        gpu_data[device.name] = {
+            "load": read_gpu_number(device / "gpu_busy_percent"),
+            "temperature": gpu_temperature / 1000 if gpu_temperature is not None else None,
+            "core_clock": read_gpu_clock(device / "pp_dpm_sclk"),
+            "memory_clock": read_gpu_clock(device / "pp_dpm_mclk"),
+            "vram_total": vram_total,
+            "vram_used": vram_used,
+            "vram_usage": 100 * vram_used / vram_total if vram_total and vram_used is not None else None,
+            "fan_rpm": fan_rpm,
+        }
+
+    return gpu_data
 
 
 def get_hardware_info():
@@ -251,13 +345,14 @@ def get_hardware_info():
 
     # Получаем список устройств, подключённых через PCI.
     gpu_command = subprocess.run(
-        args=["env", "LC_ALL=C", "lspci"],
+        args=["env", "LC_ALL=C", "lspci", "-D"],
         capture_output=True,
         text=True
     )
 
     # Создаём список для хранения названий видеокарт.
     gpu_names = []
+    gpu_addresses = []
 
     # Перебираем каждую строку вывода команды.
     for item in gpu_command.stdout.splitlines():
@@ -274,6 +369,7 @@ def get_hardware_info():
 
             # Добавляем видеокарту в список.
             gpu_names.append(gpu_name)
+            gpu_addresses.append(item.split()[0])
 
 
 
@@ -364,6 +460,7 @@ def get_hardware_info():
     return {
         "cpu_name": cpu_name,
         "gpu_names": gpu_names,
+        "gpu_addresses": gpu_addresses,
         "motherboard_vendor": motherboard_vendor,
         "motherboard_name": motherboard_name,
         "bios_version": bios_version,

@@ -4,6 +4,7 @@ Type=Application
 Name=PCMonitoringLinux
 Comment=Monitor hardware and system resources
 Comment[ru]=Мониторинг оборудования и системных ресурсов
+Comment[de]=Hardware und Systemressourcen überwachen
 Exec=pcmonitoringlinux
 Icon=utilities-system-monitor
 Terminal=false

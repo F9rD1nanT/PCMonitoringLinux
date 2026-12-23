@@ -11,15 +11,16 @@ PCMonitoringLinux is a real-time system resource monitor for Linux, built with P
 | Area | Measurements and information |
 | --- | --- |
 | CPU | Overall and per-thread utilization, per-thread frequency, physical core and logical processor counts, and temperature where available. |
-| GPU | Detected graphics card models, utilization from an available driver counter, and temperature where available. |
+| GPU | Detected graphics card models, utilization, temperature, core and memory clocks, used and total VRAM, VRAM usage percentage, and fan speed when reported by the driver. |
 | Memory and swap | RAM utilization, used, total, and available RAM, plus swap utilization and capacity. |
-| Storage | Detected drive models and capacities, space usage for the root filesystem, NVMe temperature where available, and total bytes read and written across drives. |
+| Storage | Detected drive models and capacities, space usage for the root filesystem, NVMe temperature where available, live read and write rates for the selected drive, and total bytes read and written across drives. |
 | Network | Live receive and transmit rates, total bytes received and sent, and automatic or manual network interface selection. |
-| System information | Linux distribution, kernel version, CPU architecture, motherboard model, and BIOS details where available. |
+| System information | Linux distribution, kernel version, system uptime, CPU architecture, motherboard model, and BIOS details where available. |
 
 - **Live charts** show up to 90 samples from the last 90 seconds. Hover over a point to see its value and when it was recorded.
 - **Current, minimum, and maximum values** are shown for charted metrics with available data. Minimum and maximum values cover the current application session. The refresh interval can be set to **1, 2, or 5 seconds**.
 - **Background monitoring** keeps collecting measurements and updating chart history while the window is hidden in the KDE Plasma system tray.
+- **Overview and languages** bring the main readings together. The language menu next to the refresh interval switches the window and tray between English, Russian, and German.
 
 ### System Requirements
 
@@ -62,6 +63,8 @@ pcmonitoringlinux
 
 The launcher uses the installed virtual environment automatically. If the shell cannot find the command, use `~/.local/bin/pcmonitoringlinux` or add `$HOME/.local/bin` to your `PATH`.
 
+On first launch the interface uses the system language when a translation is available, with English as the fallback. The selected language is saved in `${XDG_CONFIG_HOME:-$HOME/.config}/pcmonitoringlinux/settings.json`. Updates and uninstallation preserve this preference.
+
 ### Background Mode
 
 - **Hide** closes the window from view while monitoring continues. The window’s close button has the same effect when the tray is available.
@@ -95,22 +98,15 @@ The script removes the managed application directory, including its virtual envi
 - `~/.local/bin/pcmonitoringlinux`
 - `~/.local/share/applications/pcmonitoringlinux.desktop`
 
-The checkout stays in place. If you used custom installation paths, pass the same `XDG_DATA_HOME` and `PCMONITORINGLINUX_BIN_DIR` values to the uninstaller.
-
-### Technologies
-
-- **Python and Tkinter** for the desktop interface and canvas charts.
-- **psutil, Linux sysfs, and system utilities** for resource measurements and hardware information.
-- **dbus-next, D-Bus, StatusNotifierItem, and DBusMenu** for the tray icon and menu.
-- **Bash and freedesktop desktop entries** for per-user installation and desktop integration.
+The checkout and language preference stay in place. If you used custom installation paths, pass the same `XDG_DATA_HOME` and `PCMONITORINGLINUX_BIN_DIR` values to the uninstaller.
 
 ### Known Limitations
 
-- **Sensor availability depends on the hardware and drivers.** CPU temperature comes from `k10temp`, GPU temperature from `amdgpu`, and drive temperature from an NVMe sensor. The interface displays temperature for a single detected graphics card or a single identifiable NVMe drive, respectively. Missing readings are shown as **Недоступно** (*Unavailable*).
-- **GPU utilization comes from the first detected `gpu_busy_percent` file.** Selecting another card changes the displayed model. The utilization source remains the same. GPU clock speeds, VRAM usage, and fan speeds are currently unavailable. If the utilization file exists but cannot be read, the application reports a sampling error and retries.
+- **Sensor availability depends on the hardware and drivers.** CPU temperature comes from `k10temp`, GPU temperature from `amdgpu`, and drive temperature from an NVMe sensor. GPU temperature is matched to the selected card when the driver exposes a per-device sensor. Drive temperature is displayed for a single identifiable NVMe drive. Missing readings are marked as unavailable in the selected language.
+- **Detailed GPU telemetry depends on the driver.** The graphics card selector uses PCI addresses to match readings to devices. The overview shows the first available GPU load. Clocks, VRAM counters, and fan RPM are read from AMDGPU sysfs files when available.
 - **Network rates and totals are system-wide.** The interface selector changes the displayed interface. The charts continue to use aggregate counters. A rate is calculated after two valid samples. Until then, or when counters are unavailable, the displayed rate is zero.
-- **Storage measurements are limited.** Space usage is available for the root filesystem (`/`). Read and write totals combine all drives, and live disk transfer rates are currently unavailable.
-- **Chart history is kept in memory** and starts over when the application restarts. System uptime is currently unavailable.
+- **Storage measurements have different scopes.** Space usage refers to the root filesystem (`/`), cumulative read and write totals combine all drives, and live rates refer to the selected drive. Rates need two valid samples.
+- **Chart history is kept in memory** and starts over when the application restarts.
 
 ## Русский
 
@@ -121,15 +117,16 @@ PCMonitoringLinux — приложение для мониторинга сис�
 | Раздел | Показатели и сведения |
 | --- | --- |
 | Процессор | Общая загрузка и загрузка каждого логического процессора, частоты логических процессоров, число физических ядер и логических процессоров, температура при наличии датчика. |
-| Видеокарта | Модели обнаруженных видеокарт, загрузка по доступному счётчику драйвера и температура при наличии датчика. |
+| Видеокарта | Модели обнаруженных видеокарт, загрузка, температура, частоты ядра и памяти, занятый и общий объём VRAM, процент её использования и обороты вентилятора при наличии данных драйвера. |
 | Память и подкачка | Загрузка оперативной памяти, занятый, общий и доступный объёмы RAM, а также загрузка и объём подкачки. |
-| Накопители | Модели и объёмы обнаруженных накопителей, использование места на корневой файловой системе, температура NVMe при наличии датчика и суммарный объём прочитанных и записанных данных. |
+| Накопители | Модели и объёмы обнаруженных накопителей, использование места на корневой файловой системе, температура NVMe при наличии датчика, текущие скорости чтения и записи выбранного диска и суммарный объём прочитанных и записанных данных. |
 | Сеть | Текущая скорость приёма и передачи, суммарный объём принятого и переданного трафика, автоматический и ручной выбор сетевого интерфейса. |
-| Сведения о системе | Дистрибутив Linux, версия ядра, архитектура процессора, модель материнской платы и сведения о BIOS при их наличии. |
+| Сведения о системе | Дистрибутив Linux, версия ядра, время работы системы, архитектура процессора, модель материнской платы и сведения о BIOS при их наличии. |
 
 - **Графики в реальном времени** показывают до 90 замеров за последние 90 секунд. Наведи курсор на точку, чтобы увидеть значение и время замера.
 - **Текущие, минимальные и максимальные значения** отображаются для показателей с графиками, по которым есть данные. Минимум и максимум считаются за текущий сеанс приложения. Интервал обновления можно установить на **1, 2 или 5 секунд**.
 - **Фоновый мониторинг** продолжает сбор данных и обновление истории графиков, пока окно скрыто в системном лотке KDE Plasma.
+- **Обзор и языки** объединяют основные показания. Меню рядом с интервалом обновления переключает язык окна и трея между английским, русским и немецким.
 
 ### Системные требования
 
@@ -172,17 +169,19 @@ pcmonitoringlinux
 
 Команда запуска автоматически использует установленное виртуальное окружение. Если оболочка не находит команду, запусти `~/.local/bin/pcmonitoringlinux` или добавь `$HOME/.local/bin` в `PATH`.
 
+При первом запуске интерфейс использует системный язык при наличии перевода. В остальных случаях выбирается английский. Выбранный язык сохраняется в `${XDG_CONFIG_HOME:-$HOME/.config}/pcmonitoringlinux/settings.json`. Обновление и удаление приложения сохраняют эту настройку.
+
 ### Фоновый режим
 
-- **Hide** скрывает окно и продолжает мониторинг. Если лоток доступен, кнопка закрытия окна действует так же.
-- **Show** возвращает окно с последними показаниями и историей графиков. Окно также можно открыть щелчком по значку в лотке.
-- **Exit** останавливает мониторинг и завершает приложение.
+- **Скрыть** скрывает окно и продолжает мониторинг. Если лоток доступен, кнопка закрытия окна действует так же.
+- **Показать** возвращает окно с последними показаниями и историей графиков. Окно также можно открыть щелчком по значку в лотке.
+- **Выход** останавливает мониторинг и завершает приложение.
 
 Если значок оказался в списке скрытых элементов, его видимость можно изменить в настройках системного лотка Plasma. Если лоток недоступен, кнопка закрытия окна завершает приложение.
 
 ### Обновление
 
-Заверши работу приложения через **Exit** в лотке. Если лоток недоступен, закрой окно. Затем выполни следующие команды из папки уже клонированного проекта:
+Заверши работу приложения через **Выход** в лотке. Если лоток недоступен, закрой окно. Затем выполни следующие команды из папки уже клонированного проекта:
 
 ```bash
 git pull --ff-only
@@ -205,19 +204,12 @@ git pull --ff-only
 - `~/.local/bin/pcmonitoringlinux`
 - `~/.local/share/applications/pcmonitoringlinux.desktop`
 
-Клонированный репозиторий остаётся на месте. Если при установке использовались свои пути, передай скрипту удаления те же значения `XDG_DATA_HOME` и `PCMONITORINGLINUX_BIN_DIR`.
-
-### Используемые технологии
-
-- **Python и Tkinter** для графического интерфейса и графиков на Canvas.
-- **psutil, Linux sysfs и системные утилиты** для сбора показателей и сведений об оборудовании.
-- **dbus-next, D-Bus, StatusNotifierItem и DBusMenu** для значка и меню системного лотка.
-- **Bash и ярлыки формата freedesktop** для пользовательской установки и интеграции с рабочим столом.
+Клонированный репозиторий и настройка языка остаются на месте. Если при установке использовались свои пути, передай скрипту удаления те же значения `XDG_DATA_HOME` и `PCMONITORINGLINUX_BIN_DIR`.
 
 ### Известные ограничения
 
-- **Доступность датчиков зависит от оборудования и драйверов.** Температура CPU берётся из `k10temp`, температура GPU — из `amdgpu`, температура накопителя — из датчика NVMe. Интерфейс показывает температуру для одной обнаруженной видеокарты или одного однозначно определённого диска NVMe соответственно. Отсутствующие показания отображаются как **Недоступно**.
-- **Загрузка GPU берётся из первого найденного файла `gpu_busy_percent`.** Выбор другой видеокарты меняет отображаемую модель. Источник данных о загрузке остаётся прежним. Частоты GPU, использование VRAM и скорость вентиляторов пока недоступны. Если файл загрузки существует, но его не удаётся прочитать, приложение сообщает об ошибке и повторяет замер.
+- **Доступность датчиков зависит от оборудования и драйверов.** Температура CPU берётся из `k10temp`, температура GPU — из `amdgpu`, температура накопителя — из датчика NVMe. Температура видеокарты привязывается к выбранному устройству, если драйвер предоставляет датчик для него. Температура накопителя отображается для одного однозначно определённого диска NVMe. Отсутствующие показания отмечаются на выбранном языке.
+- **Подробные показания GPU зависят от драйвера.** Показания привязываются к выбранной видеокарте по PCI-адресу. В обзоре показывается первое доступное значение загрузки GPU. Частоты, счётчики VRAM и обороты вентилятора читаются из файлов AMDGPU в sysfs при наличии данных.
 - **Скорости и объёмы трафика рассчитываются по всей системе.** Выбор интерфейса меняет отображаемый интерфейс. Графики продолжают использовать суммарные счётчики. Для расчёта скорости нужны два действительных замера. До их получения или при недоступности счётчиков отображается нулевая скорость.
-- **Показатели накопителей ограничены.** Данные об использовании места доступны для корневой файловой системы (`/`). Объёмы чтения и записи суммируются по всем накопителям. Текущие скорости чтения и записи пока недоступны.
-- **История графиков хранится в памяти** и начинается заново после перезапуска приложения. Время работы системы пока недоступно.
+- **У показателей накопителей разный охват.** Данные об использовании места относятся к корневой файловой системе (`/`), объёмы чтения и записи суммируются по всем накопителям, а текущие скорости относятся к выбранному диску. Для расчёта скоростей нужны два действительных замера.
+- **История графиков хранится в памяти** и начинается заново после перезапуска приложения.

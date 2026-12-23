@@ -55,8 +55,10 @@ fi
 python3 -m venv "$app_dir/.venv"
 "$app_dir/.venv/bin/python" -m pip install -r "$source_dir/requirements.txt"
 # Явный список файлов исключает рабочее окружение, резервные копии и черновики.
-install -m 644 -- "$source_dir/main.py" "$source_dir/Interface.py" \
+install -m 644 -- "$source_dir/main.py" "$source_dir/Interface.py" "$source_dir/localization.py" \
     "$source_dir/requirements.txt" "$source_dir/README.md" "$app_dir/"
+install -d -- "$app_dir/locales"
+install -m 644 -- "$source_dir"/locales/*.json "$app_dir/locales/"
 install -m 755 -- "$source_dir/uninstall.sh" "$app_dir/"
 # При обновлении графики уже находятся в Interface.py.
 rm -f -- "$app_dir/monitor_charts.py"

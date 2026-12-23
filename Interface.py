@@ -14,15 +14,17 @@ from dbus_next.aio.message_bus import MessageBus
 from dbus_next.constants import MessageType, PropertyAccess
 from dbus_next.errors import DBusError
 from dbus_next.message import Message
-from dbus_next.service import ServiceInterface, dbus_property, method
+from dbus_next.service import ServiceInterface, dbus_property, method, signal
 from dbus_next.signature import Variant
+
+from localization import Localization
 
 try:
     import tkinter as tk
     from tkinter import ttk
 except ImportError as error:
     if __name__ == "__main__":
-        raise SystemExit(f"Для запуска интерфейса нужен Tk 8.6: {error}") from None
+        raise SystemExit(f"{Localization().text('tk_import_error')}: {error}") from None
     raise
 
 from main import get_hardware_info, get_sensor_data
@@ -37,8 +39,6 @@ GREEN = "#a7c080"
 TEAL = "#83c092"
 ORANGE = "#e69875"
 ERROR = "#e67e80"
-EMPTY = "Недоступно"
-AUTOMATIC = "Автовыбор"
 PLOT_BACKGROUND = "#273136"
 GRID = "#435057"
 HISTORY_SECONDS = 90
@@ -68,9 +68,10 @@ def dbus_signature(*input_types, output=""):
 class TrayItem(ServiceInterface):
     """Значок StatusNotifierItem, который рисует сама панель Plasma."""
 
-    def __init__(self, actions):
+    def __init__(self, actions, text):
         super().__init__("org.kde.StatusNotifierItem")
         self.actions = actions
+        self.text = text
 
     @dbus_property(access=PropertyAccess.READ)
     @dbus_signature(output="s")
@@ -100,7 +101,11 @@ class TrayItem(ServiceInterface):
     @dbus_property(access=PropertyAccess.READ)
     @dbus_signature(output="(sa(iiay)ss)")
     def ToolTip(self):
-        return [TRAY_ICON, [], "PCMonitoringLinux", "Системный монитор"]
+        return [TRAY_ICON, [], "PCMonitoringLinux", self.text("tray_description")]
+
+    @signal()
+    def NewToolTip(self):
+        pass
 
     @dbus_property(access=PropertyAccess.READ)
     @dbus_signature(output="b")
@@ -121,14 +126,16 @@ class TrayItem(ServiceInterface):
 class TrayMenu(ServiceInterface):
     """Статическое меню DBusMenu. Действия выполняет поток Tk."""
 
-    labels = {1: "Show", 2: "Hide", 3: "Exit"}
+    labels = {1: "show", 2: "hide", 3: "exit"}
 
-    def __init__(self, actions):
+    def __init__(self, actions, text):
         super().__init__("com.canonical.dbusmenu")
         self.actions = actions
+        self.text = text
+        self.revision = 1
         self.items = {0: {"children-display": Variant("s", "submenu")}}
         self.items.update({
-            item: {"label": Variant("s", label), "enabled": Variant("b", True), "visible": Variant("b", True)}
+            item: {"label": Variant("s", text(f"tray_{label}")), "enabled": Variant("b", True), "visible": Variant("b", True)}
             for item, label in self.labels.items()
         })
 
@@ -145,12 +152,12 @@ class TrayMenu(ServiceInterface):
     @dbus_signature("i", "i", "as", output="u(ia{sv}av)")
     def GetLayout(self, parent_id: int, depth: int, names: list[str]):
         if parent_id not in self.items:
-            raise DBusError("org.freedesktop.DBus.Error.InvalidArgs", "Unknown menu item")
+            raise DBusError("org.freedesktop.DBus.Error.InvalidArgs", self.text("tray_invalid_item"))
         children = [
             Variant("(ia{sv}av)", [item, self.item_properties(item, names), []])
             for item in self.labels
         ] if parent_id == 0 and depth != 0 else []
-        return [1, [parent_id, self.item_properties(parent_id, names), children]]
+        return [self.revision, [parent_id, self.item_properties(parent_id, names), children]]
 
     @method()
     @dbus_signature("ai", "as", output="a(ia{sv})")
@@ -164,7 +171,7 @@ class TrayMenu(ServiceInterface):
 
     def send_action(self, item, event):
         if event == "clicked" and item in self.labels:
-            self.actions.put(self.labels[item].lower())
+            self.actions.put(self.labels[item])
 
     @method()
     @dbus_signature("i", "s", "v", "u")
@@ -177,6 +184,27 @@ class TrayMenu(ServiceInterface):
         for item, event, _, _ in events:
             self.send_action(item, event)
         return [item for item, _, _, _ in events if item not in self.items]
+
+
+    @signal()
+    @dbus_signature("a(ia{sv})", "a(ias)", output="a(ia{sv})a(ias)")
+    def ItemsPropertiesUpdated(self, updated, removed):
+        return [updated, removed]
+
+    @signal()
+    @dbus_signature("u", "i", output="ui")
+    def LayoutUpdated(self, revision: int, parent_id: int):
+        return [revision, parent_id]
+
+    def retranslate(self):
+        changed = []
+        for item, action in self.labels.items():
+            label = Variant("s", self.text(f"tray_{action}"))
+            self.items[item]["label"] = label
+            changed.append([item, {"label": label}])
+        self.revision += 1
+        self.ItemsPropertiesUpdated(changed, [])
+        self.LayoutUpdated(self.revision, 0)
 
 
 async def maintain_tray_registration(bus, actions):
@@ -231,11 +259,27 @@ async def maintain_tray_registration(bus, actions):
             actions.put("tray-available" if available else "tray-unavailable")
 
 
-async def serve_tray(actions, stopped):
+async def serve_tray(actions, stopped, text):
     bus = MessageBus()
     await asyncio.wait_for(bus.connect(), timeout=3)
-    bus.export(TRAY_ITEM_PATH, TrayItem(actions))
-    bus.export(TRAY_MENU_PATH, TrayMenu(actions))
+    item = TrayItem(actions, text)
+    menu = TrayMenu(actions, text)
+    bus.export(TRAY_ITEM_PATH, item)
+    bus.export(TRAY_MENU_PATH, menu)
+    loop = asyncio.get_running_loop()
+
+    def update_language():
+        menu.retranslate()
+        item.NewToolTip()
+
+    def request_translation():
+        try:
+            loop.call_soon_threadsafe(update_language)
+        except RuntimeError:
+            pass  # The tray connection has already closed.
+
+    actions.put(request_translation)
+    update_language()
     disconnected = asyncio.create_task(bus.wait_for_disconnect())
     registration = asyncio.create_task(maintain_tray_registration(bus, actions))
     try:
@@ -252,11 +296,11 @@ async def serve_tray(actions, stopped):
         await asyncio.gather(registration, disconnected, return_exceptions=True)
 
 
-def run_tray(actions, stopped):
+def run_tray(actions, stopped, text):
     try:
-        asyncio.run(serve_tray(actions, stopped))
+        asyncio.run(serve_tray(actions, stopped, text))
     except Exception as error:
-        logging.warning("Системный трей недоступен: %s", error)
+        logging.warning("%s: %s", text("tray_error"), error)
     finally:
         actions.put("tray-unavailable")
 
@@ -266,39 +310,49 @@ def set_text(widget, text):
         widget.configure(text=text)
 
 
-def known(value):
-    return value if value and value != "Unknown" else EMPTY
+class Formats:
+    def __init__(self, text):
+        self.text = text
 
+    def known(self, value):
+        return value if value and value != "Unknown" else self.text("unavailable")
 
-def number(value, suffix="", precision=0):
-    return f"{value:.{precision}f}{suffix}" if value is not None else EMPTY
+    def number(self, value, suffix="", precision=0):
+        if value is None:
+            return self.text("unavailable")
+        return f"{value:.{precision}f}".replace(".", self.text("decimal")) + suffix
 
+    def percent(self, value):
+        return self.number(value, "%", 1)
 
-def percent(value):
-    return number(value, "%", 1)
+    def temperature(self, value):
+        return self.number(value, " °C", 1)
 
+    def gib(self, value):
+        return self.number(value, " " + self.text("gib"), 1)
 
-def temperature(value):
-    return number(value, " °C", 1)
+    def volume(self, value):
+        return self.gib(value / 1024**3 if value is not None else None)
 
+    def rate(self, value):
+        if value is None:
+            return self.text("unavailable")
+        for unit in ("bytes_sec", "kib_sec", "mib_sec", "gib_sec"):
+            if abs(value) < 1024 or unit == "gib_sec":
+                return self.number(value, " " + self.text(unit), 1 if value else 0)
+            value /= 1024
 
-def volume(value):
-    return number(value / 1024**3, " ГиБ", 1) if value is not None else EMPTY
+    def uptime(self, value):
+        if value is None:
+            return self.text("unavailable")
+        days, minutes = divmod(int(value) // 60, 1440)
+        hours, minutes = divmod(minutes, 60)
+        return self.text("uptime_duration", days=days, hours=hours, minutes=minutes)
 
-
-def rate(value):
-    if value is None:
-        return EMPTY
-    for unit in ("Б/с", "КиБ/с", "МиБ/с", "ГиБ/с"):
-        if abs(value) < 1024 or unit == "ГиБ/с":
-            return number(value, f" {unit}", 1 if value else 0)
-        value /= 1024
-
-
-def used_total(used, total):
-    if used is None and total is None:
-        return EMPTY
-    return f"{number(used, ' ГиБ', 1)} / {number(total, ' ГиБ', 1)}"
+    def used_total(self, used, total):
+        if used is None and total is None:
+            return self.text("unavailable")
+        return f"{self.gib(used)} / {self.gib(total)}"
 
 
 def configure_style(root):
@@ -317,11 +371,12 @@ def configure_style(root):
     style.map("Section.TButton", background=[("active", INSET)])
     style.configure("Navigation.TButton", background=PANEL, foreground=TEXT, padding=(9, 4))
     style.map("Navigation.TButton", background=[("active", INSET)], foreground=[("active", GREEN)])
+    style.configure("Active.Navigation.TButton", background=INSET, foreground=GREEN)
     style.configure("Caption.TLabel", background=PANEL, foreground=MUTED)
     style.configure("Extrema.TLabel", background=PANEL, foreground=MUTED,
                     font=("TkDefaultFont", 9))
     style.configure("Metric.TLabel", background=PANEL, foreground=TEXT,
-                    font=("TkDefaultFont", 11, "bold"))
+                    font=("TkDefaultFont", 14, "bold"))
     style.configure("Unavailable.Metric.TLabel", foreground=MUTED)
     style.configure("Subheading.TLabel", background=PANEL, foreground=TEXT,
                     font=("TkDefaultFont", 10, "bold"))
@@ -366,17 +421,24 @@ class Series:
 class Chart(tk.Canvas):
     WINDOW = HISTORY_SECONDS
 
-    def __init__(self, parent, color, formatter, limits=None):
+    def __init__(self, parent, color, formats, kind, limits=None):
         super().__init__(parent, background=PLOT_BACKGROUND, width=1, height=108,
                          highlightthickness=0, borderwidth=0)
         self.color = color
-        self.formatter = formatter
+        self.text = formats.text
+        self.formatter = getattr(formats, kind)
+        self.kind = kind
         self.limits = limits
         self.series = None
         self.timestamp = None
         self.plot_bounds = None
         self.points = []
         self.pointer = None
+        self.plot_items = {}
+        self.visible_plot_items = set()
+        self.cursor_items = {}
+        self.visible_cursor_items = set()
+        self.last_size = None
         self.area_color = "#%02x%02x%02x" % tuple(
             (background * 4 + foreground) // (5 * 257)
             for background, foreground in zip(self.winfo_rgb(PLOT_BACKGROUND), self.winfo_rgb(color))
@@ -396,11 +458,40 @@ class Chart(tk.Canvas):
         if self.winfo_ismapped():
             self.draw()
 
+    def paint_item(self, items, visible, name, kind, coords, **options):
+        item = items.get(name)
+        if item is None:
+            item = getattr(self, f"create_{kind}")(*coords, **options)
+            items[name] = item
+        else:
+            self.coords(item, *coords)
+            self.itemconfigure(item, state="normal", **options)
+        self.tag_raise(item)
+        visible.add(name)
+        return item
+
     def draw(self, event=None):
-        self.delete("all")
+        size = (self.winfo_width(), self.winfo_height())
+        if event is not None and event.type == tk.EventType.Configure and size == self.last_size:
+            return
+        self.last_size = size
+        previous = self.visible_plot_items
+        self.visible_plot_items = set()
         self.points.clear()
         self.plot_bounds = None
-        width, height = self.winfo_width(), self.winfo_height()
+        self.draw_plot(*size)
+        for name in previous - self.visible_plot_items:
+            self.itemconfigure(self.plot_items[name], state="hidden")
+        self.draw_pointer()
+
+    def plot(self, name, kind, *coords, **options):
+        return self.paint_item(self.plot_items, self.visible_plot_items, name, kind, coords, **options)
+
+    def cursor(self, name, kind, *coords, **options):
+        return self.paint_item(self.cursor_items, self.visible_cursor_items, name, kind, coords,
+                               tags="cursor", **options)
+
+    def draw_plot(self, width, height):
         left, top, right, bottom = 67, 13, width - 16, height - 25
         if right <= left or bottom <= top:
             return
@@ -412,12 +503,12 @@ class Chart(tk.Canvas):
         values = [value for _, value in samples if value is not None]
 
         if not values:
-            self.create_text(width / 2, height / 2, text="Недоступно", fill=MUTED)
+            self.plot("unavailable", "text", width / 2, height / 2, text=self.text("unavailable"), fill=MUTED)
             return
 
         if self.limits is not None:
             low, high = self.limits
-        elif self.formatter is temperature:
+        elif self.kind == "temperature":
             low = 2 * floor(min(values) / 2)
             high = max(low + 4, 2 * ceil(max(values) / 2))
         else:
@@ -426,29 +517,39 @@ class Chart(tk.Canvas):
             if high == max(values):
                 high += (high - low) * 0.1
 
+        axis_labels = []
         for fraction in (0, 0.5, 1):
-            y = bottom - fraction * (bottom - top)
-            self.create_line(left, y, right, y, fill=GRID)
             axis_value = low + fraction * (high - low)
-            label = f"{axis_value:.0f}%" if self.formatter is percent else self.formatter(axis_value)
-            self.create_text(left - 9, y, text=label, anchor="e", fill=MUTED,
-                             font=("TkDefaultFont", 8))
-        for fraction, label, anchor in (
-            (0, "−90 с", "sw"), (1 / 3, "−60 с", "s"), (2 / 3, "−30 с", "s"), (1, "Сейчас", "se"),
-        ):
+            label = f"{axis_value:.0f}%" if self.kind == "percent" else self.formatter(axis_value)
+            axis_labels.append((fraction, label))
+        axis_font = ("TkDefaultFont", 8)
+        left = max(left, 18 + max(self.tk.call("font", "measure", axis_font, label) for _, label in axis_labels))
+        if right <= left:
+            return
+        for fraction, label in axis_labels:
+            y = bottom - fraction * (bottom - top)
+            self.plot(("horizontal", fraction), "line", left, y, right, y, fill=GRID)
+            self.plot(("y_label", fraction), "text", left - 9, y, text=label, anchor="e", fill=MUTED,
+                      font=axis_font)
+        for index, anchor in enumerate(("sw", "s", "s", "se")):
+            fraction = index / 3
+            remaining = round(self.WINDOW * (1 - fraction))
+            label = "−" + self.text("seconds", value=remaining) if remaining else self.text("now")
             x = left + fraction * (right - left)
-            self.create_line(x, top, x, bottom, fill=GRID, dash=(2, 4))
-            self.create_text(x, height - 5, text=label, anchor=anchor, fill=MUTED,
-                             font=("TkDefaultFont", 8))
+            self.plot(("vertical", index), "line", x, top, x, bottom, fill=GRID, dash=(2, 4))
+            self.plot(("x_label", index), "text", x, height - 5, text=label, anchor=anchor,
+                      fill=MUTED, font=axis_font)
 
         self.plot_bounds = (left, top, right, bottom)
         points = []
+        segment = 0
         previous_time = None
         for time, value in samples:
             # Пропуски датчика или пауза сбора прерывают линию графика.
             # В обычном режиме между замерами может пройти до пяти секунд.
-            if value is None or (previous_time is not None and time - previous_time > 8):
-                self.draw_segment(points, bottom)
+            if points and (value is None or (previous_time is not None and time - previous_time > 8)):
+                self.draw_segment(segment, points, bottom)
+                segment += 1
                 points = []
             if value is not None:
                 x = right - (self.timestamp - time) / self.WINDOW * (right - left)
@@ -457,20 +558,19 @@ class Chart(tk.Canvas):
                 points.extend((x, y))
                 self.points.append((x, y, time, value))
             previous_time = time
-        self.draw_segment(points, bottom)
+        self.draw_segment(segment, points, bottom)
         if self.points:
             x, y, _, _ = self.points[-1]
-            self.create_oval(x - 3, y - 3, x + 3, y + 3, fill=self.color, outline=PLOT_BACKGROUND)
-        self.draw_pointer()
+            self.plot("latest", "oval", x - 3, y - 3, x + 3, y + 3, fill=self.color, outline=PLOT_BACKGROUND)
 
-    def draw_segment(self, points, bottom):
+    def draw_segment(self, segment, points, bottom):
         if len(points) >= 4:
-            self.create_polygon(points[0], bottom, *points, points[-2], bottom,
-                                fill=self.area_color, outline="")
-            self.create_line(*points, fill=self.color, width=2)
+            self.plot(("area", segment), "polygon", points[0], bottom, *points, points[-2], bottom,
+                      fill=self.area_color, outline="")
+            self.plot(("line", segment), "line", *points, fill=self.color, width=2)
         elif points:
             x, y = points
-            self.create_oval(x - 2, y - 2, x + 2, y + 2, fill=self.color, outline="")
+            self.plot(("dot", segment), "oval", x - 2, y - 2, x + 2, y + 2, fill=self.color, outline="")
 
     def move_pointer(self, event):
         self.pointer = (event.x, event.y)
@@ -478,10 +578,16 @@ class Chart(tk.Canvas):
 
     def clear_pointer(self, event):
         self.pointer = None
-        self.delete("cursor")
+        self.draw_pointer()
 
     def draw_pointer(self):
-        self.delete("cursor")
+        previous = self.visible_cursor_items
+        self.visible_cursor_items = set()
+        self.draw_cursor()
+        for name in previous - self.visible_cursor_items:
+            self.itemconfigure(self.cursor_items[name], state="hidden")
+
+    def draw_cursor(self):
         if self.pointer is None or self.plot_bounds is None or not self.points:
             return
         left, top, right, bottom = self.plot_bounds
@@ -492,34 +598,38 @@ class Chart(tk.Canvas):
         if abs(x - mouse_x) > max(16, 3 * (right - left) / self.WINDOW):
             return
         seconds_ago = round(self.timestamp - sampled_at)
-        elapsed = f"{seconds_ago} с назад" if seconds_ago else "Сейчас"
-        self.create_line(x, top, x, bottom, fill=MUTED, dash=(3, 3), tags="cursor")
-        self.create_oval(x - 4, y - 4, x + 4, y + 4, fill=self.color, outline=TEXT, tags="cursor")
+        elapsed = self.text("seconds_ago", value=seconds_ago) if seconds_ago else self.text("now")
+        self.cursor("guide", "line", x, top, x, bottom, fill=MUTED, dash=(3, 3))
+        self.cursor("point", "oval", x - 4, y - 4, x + 4, y + 4, fill=self.color, outline=TEXT)
         # Подсказка открывается с той стороны, где больше места.
         anchor = "nw" if x < (left + right) / 2 else "ne"
-        label = self.create_text(x + (9 if anchor == "nw" else -9), top + 3,
-                                 text=f"{self.formatter(value)}  ·  {elapsed}", anchor=anchor,
-                                 fill=TEXT, font=("TkDefaultFont", 9), tags="cursor")
+        label = self.cursor("label", "text", x + (9 if anchor == "nw" else -9), top + 3,
+                            text=f"{self.formatter(value)}  ·  {elapsed}", anchor=anchor,
+                            fill=TEXT, font=("TkDefaultFont", 9))
         x1, y1, x2, y2 = self.bbox(label)
-        background = self.create_rectangle(x1 - 5, y1 - 3, x2 + 5, y2 + 3,
-                                           fill=PANEL, outline=BORDER, tags="cursor")
+        background = self.cursor("background", "rectangle", x1 - 5, y1 - 3, x2 + 5, y2 + 3,
+                                 fill=PANEL, outline=BORDER)
         self.tag_lower(background, label)
 
 
 class MonitorCard(ttk.Frame):
-    def __init__(self, parent, title, metrics, charts=(), on_select=None,
-                 selector_label="Устройство", automatic=False):
+    def __init__(self, parent, title, metrics, ui, charts=(), on_select=None,
+                 selector_label="device", automatic=False):
         super().__init__(parent, style="Card.TFrame", padding=(13, 9))
         self.columnconfigure(0, weight=1)
         self.metrics = {}
         self.charts = {}
         self.title = title
+        self.text = ui.text
+        self.label_text = ui.label_text
+        self.automatic_label = self.text("automatic")
+        self.table_headings = ()
         self.collapsed = False
         self.on_expand = None
         self.table_section = None
         header = ttk.Frame(self, style="Panel.TFrame")
         header.grid(row=0, column=0, sticky="ew")
-        self.toggle_button = ttk.Button(header, text=f"▾ {title}", style="Section.TButton",
+        self.toggle_button = ttk.Button(header, text=f"▾ {self.text(title)}", style="Section.TButton",
                                         command=self.toggle)
         self.toggle_button.pack(side="left")
 
@@ -529,9 +639,9 @@ class MonitorCard(ttk.Frame):
         if on_select is not None:
             self.selector = ttk.Combobox(header, state="disabled", width=13, justify="center")
             self.selector.pack(side="right")
-            self.selector.set(EMPTY)
+            self.selector.set(self.text("unavailable"))
             self.selector.bind("<<ComboboxSelected>>", on_select)
-            ttk.Label(header, text=selector_label, style="Caption.TLabel").pack(side="right", padx=(4, 5))
+            ttk.Label(header, textvariable=self.label_text(selector_label), style="Caption.TLabel").pack(side="right", padx=(4, 5))
 
         self.body = ttk.Frame(self, style="Panel.TFrame")
         self.body.grid(row=1, column=0, sticky="ew")
@@ -541,31 +651,35 @@ class MonitorCard(ttk.Frame):
         self.subtitle.bind("<Configure>", self.wrap_label)
 
         self.readings = ttk.Frame(self.body, style="Panel.TFrame")
-        columns = min(2, len(metrics))
+        columns = min(3 if title == "overview" else 2, len(metrics))
         for index, (key, title) in enumerate(metrics):
             row, column = divmod(index, columns)
             self.readings.columnconfigure(column, weight=1, uniform="metrics")
             group = ttk.Frame(self.readings, style="Panel.TFrame")
             group.grid(row=row, column=column, sticky="new", padx=(0, 8), pady=(0, 7))
-            ttk.Label(group, text=title, style="Caption.TLabel").pack(anchor="w")
-            value = ttk.Label(group, text=EMPTY, style="Unavailable.Metric.TLabel")
-            value.pack(anchor="w")
+            caption = ttk.Label(group, textvariable=self.label_text(title), style="Caption.TLabel", wraplength=155)
+            caption.pack(fill="x")
+            caption.bind("<Configure>", self.wrap_label)
+            value = ttk.Label(group, text=self.text("unavailable"), style="Unavailable.Metric.TLabel", wraplength=155)
+            value.pack(fill="x")
+            value.bind("<Configure>", self.wrap_label)
             extrema = ttk.Label(group, style="Extrema.TLabel")
             extrema.pack(fill="x")
             extrema.bind("<Configure>", self.wrap_label)
             self.metrics[key] = (value, extrema)
 
         self.plots = ttk.Frame(self.body, style="Panel.TFrame")
-        for key, title, color, formatter, limits in charts:
+        for key, title, color, kind, limits in charts:
             group = ttk.Frame(self.plots, style="Panel.TFrame")
             group.pack(fill="x", pady=(0, 8))
-            ttk.Label(group, text=title, style="Subheading.TLabel").pack(anchor="w", pady=(0, 4))
-            chart = Chart(group, color, formatter, limits)
+            ttk.Label(group, textvariable=self.label_text(title), style="Subheading.TLabel").pack(anchor="w", pady=(0, 4))
+            chart = Chart(group, color, ui.formats, kind, limits)
             chart.pack(fill="x")
             self.charts[key] = chart
         self.arrange_body(wide=False)
 
     def arrange_body(self, wide):
+        wide = wide and bool(self.charts)
         self.body.columnconfigure(0, weight=1)
         self.body.columnconfigure(1, weight=3 if wide else 0)
         self.readings.grid(row=1, column=0, columnspan=1 if wide else 2, sticky="new",
@@ -581,39 +695,65 @@ class MonitorCard(ttk.Frame):
         if event.width > 1:
             event.widget.configure(wraplength=event.width)
 
+    def update_title(self):
+        arrow = "▸" if self.collapsed else "▾"
+        set_text(self.toggle_button, f"{arrow} {self.text(self.title)}")
+
+    def retranslate(self, previous_unavailable):
+        self.update_title()
+        if self.selector is not None:
+            automatic = self.text("automatic")
+            selected = self.selector.get()
+            if selected == previous_unavailable:
+                self.selector.set(self.text("unavailable"))
+            elif self.automatic and selected == self.automatic_label:
+                self.selector.set(automatic)
+            if self.automatic and self.device_choices:
+                self.device_choices = (automatic, *self.device_choices[1:])
+                self.selector.configure(values=self.device_choices)
+            self.automatic_label = automatic
+        for label, _ in self.metrics.values():
+            if label.cget("text") == previous_unavailable:
+                set_text(label, self.text("unavailable"))
+        if self.table_section is not None:
+            for key, message, _ in self.table_headings:
+                self.table.heading(key, text=self.text(message))
+
     def toggle(self):
         self.collapsed = not self.collapsed
+        self.update_title()
         if self.collapsed:
-            self.toggle_button.configure(text=f"▸ {self.title}")
             self.body.grid_remove()
         else:
-            self.toggle_button.configure(text=f"▾ {self.title}")
             self.body.grid()
             if self.on_expand is not None:
                 self.on_expand()
 
     def select_device(self, devices, preferred=None):
+        selector = self.selector
+        if selector is None:
+            return ""
         choices = tuple(devices)
         if self.automatic and choices:
-            choices = (AUTOMATIC, *choices)
+            choices = (self.automatic_label, *choices)
         if self.device_choices != choices:
-            self.selector.configure(values=choices, state="readonly" if choices else "disabled")
+            selector.configure(values=choices, state="readonly" if choices else "disabled")
             self.device_choices = choices
-        selected = self.selector.get()
+        selected = selector.get()
         if selected not in choices:
-            selected = choices[0] if choices else EMPTY
-            if selected != self.selector.get():
-                self.selector.set(selected)
+            selected = choices[0] if choices else self.text("unavailable")
+            if selected != selector.get():
+                selector.set(selected)
         if not choices:
             return ""
-        if self.automatic and selected == AUTOMATIC:
+        if self.automatic and selected == self.automatic_label:
             return preferred if preferred in devices else choices[1]
         return selected
 
     def show(self, key, text, extrema=""):
         value, summary = self.metrics[key]
         if value.cget("text") != text:
-            style = "Unavailable.Metric.TLabel" if text == EMPTY else "Metric.TLabel"
+            style = "Unavailable.Metric.TLabel" if text == self.text("unavailable") else "Metric.TLabel"
             value.configure(text=text, style=style)
         set_text(summary, extrema)
 
@@ -622,17 +762,27 @@ class MonitorCard(ttk.Frame):
         section.grid(row=3, column=0, columnspan=2, sticky="ew")
         self.table_section = section
         section.columnconfigure(0, weight=1)
-        ttk.Label(section, text=title, style="Subheading.TLabel").grid(row=0, column=0, sticky="w",
+        ttk.Label(section, textvariable=self.label_text(title), style="Subheading.TLabel").grid(row=0, column=0, sticky="w",
                                                                       pady=(0, 3))
         table = ttk.Treeview(section, columns=tuple(column[0] for column in columns),
                              show="headings", height=height)
         for key, text, width in columns:
-            table.heading(key, text=text)
+            table.heading(key, text=self.text(text))
             table.column(key, width=width, minwidth=35, anchor="w")
         scrollbar = ttk.Scrollbar(section, orient="vertical", command=table.yview)
-        table.configure(yscrollcommand=scrollbar.set)
-        table.grid(row=1, column=0, sticky="ew")
         scrollbar.grid(row=1, column=1, sticky="ns")
+
+        def update_scrollbar(first, last):
+            scrollbar.set(first, last)
+            if float(first) <= 0 and float(last) >= 1:
+                scrollbar.grid_remove()
+            elif not scrollbar.winfo_manager():
+                scrollbar.grid()
+
+        table.configure(yscrollcommand=update_scrollbar)
+        table.grid(row=1, column=0, sticky="ew")
+        self.table = table
+        self.table_headings = columns
         return table
 
 
@@ -653,7 +803,7 @@ def sync_table(table, rows):
                 table.item(iid, values=values)
 
 
-def collect_in_background(results, commands):
+def collect_in_background(results, commands, text):
     # Вызов CPU в main.py занимает одну секунду. Отсчитываем интервал от начала замера.
     hardware = None
     interval = 1
@@ -665,7 +815,7 @@ def collect_in_background(results, commands):
                 hardware = get_hardware_info()
             result = (monotonic(), hardware, data, datetime.now())
         except Exception:
-            logging.exception("Ошибка сбора системных данных")
+            logging.exception(text("sample_error"))
             result = (monotonic(), hardware, None, None)
 
         # Если Tk занят, ему достаточно самого свежего результата. Очередь не растёт.
@@ -699,8 +849,15 @@ def preferred_network(data):
 
 
 class Dashboard:
-    def __init__(self, root):
+    def __init__(self, root, localization=None):
         self.root = root
+        self.localization = localization if localization is not None else Localization()
+        self.text = self.localization.text
+        self.formats = Formats(self.text)
+        self.translated_labels = {}
+        self.tray_translation = None
+        self.status_message = "first_sample"
+        self.last_updated = ""
         self.results = deque(maxlen=1)
         self.commands = Queue()
         self.tray_actions = Queue()
@@ -718,27 +875,44 @@ class Dashboard:
         root.minsize(550, 500)
         configure_style(root)
 
-        container = ttk.Frame(root, padding=(14, 8, 14, 5))
+        container = ttk.Frame(root, padding=(14, 10, 14, 5))
         container.pack(fill="x")
-        ttk.Label(container, text="PCMonitoringLinux", style="Title.TLabel").pack(side="left")
-        self.status = ttk.Label(container, text="Первый замер…", style="Status.TLabel")
-        self.status.pack(side="right")
-        refresh = ttk.Combobox(container, values=("1 с", "2 с", "5 с"), state="readonly",
-                               width=4, justify="center")
-        refresh.set("1 с")
-        refresh.pack(side="right", padx=(4, 9))
-        ttk.Label(container, text="Интервал").pack(side="right")
+        container.columnconfigure(0, weight=1)
+        ttk.Label(container, text="PCMonitoringLinux", style="Title.TLabel").grid(row=0, column=0, sticky="w")
+        self.controls = ttk.Frame(container)
+        self.controls.grid(row=1, column=0, columnspan=2, sticky="e", pady=(5, 0))
+        self.wide_header = False
+        language = ttk.Combobox(self.controls, values=tuple(self.localization.languages.values()),
+                                state="readonly", width=9)
+        language.set(self.localization.languages[self.localization.language])
+        language.pack(side="right")
+        language.bind("<<ComboboxSelected>>", self.change_language)
+        self.language = language
+        ttk.Label(self.controls, textvariable=self.label_text("language")).pack(side="right", padx=(8, 4))
+        refresh = ttk.Combobox(self.controls, state="readonly", width=4, justify="center")
+        refresh.pack(side="right")
+        ttk.Label(self.controls, textvariable=self.label_text("interval")).pack(side="right", padx=(4, 4))
         refresh.bind("<<ComboboxSelected>>", self.change_interval)
         self.refresh = refresh
-        self.system = ttk.Label(root, style="System.TLabel", padding=(14, 0, 14, 5))
+        self.intervals = (1, 2, 5)
+        self.update_intervals(0)
+        self.add_tooltip(refresh, "interval_tip")
+        self.add_tooltip(language, "language_tip")
+        self.status = ttk.Label(root, style="Status.TLabel", padding=(14, 0, 14, 2))
+        self.status.pack(fill="x")
+        self.settings_notice = ttk.Label(root, style="Error.TLabel", padding=(14, 0, 14, 4))
+        self.update_status()
+        self.system = ttk.Label(root, style="System.TLabel", padding=(14, 0, 14, 7))
         self.system.pack(fill="x")
-        self.system.bind("<Configure>", lambda event: self.system.configure(wraplength=max(1, event.width - 28)))
+        self.system.bind("<Configure>", lambda event: self.system.configure(wraplength=max(1, event.width - 36)))
 
-        navigation = ttk.Frame(root, padding=(12, 0, 12, 7))
-        navigation.pack(fill="x")
+        self.navigation = ttk.Frame(root, padding=(12, 0, 12, 7))
+        self.navigation.pack(fill="x")
+        self.navigation_buttons = []
+        self.navigation_columns = 0
         viewport = ttk.Frame(root, padding=(8, 0, 8, 7))
         viewport.pack(fill="both", expand=True)
-        self.canvas = tk.Canvas(viewport, background=BACKGROUND, highlightthickness=0)
+        self.canvas = tk.Canvas(viewport, background=BACKGROUND, highlightthickness=0, yscrollincrement=12)
         scrollbar = ttk.Scrollbar(viewport, orient="vertical", command=self.canvas.yview)
         self.canvas.configure(yscrollcommand=scrollbar.set)
         scrollbar.pack(side="right", fill="y")
@@ -748,65 +922,168 @@ class Dashboard:
         self.content_window = self.canvas.create_window(0, 0, window=self.content, anchor="nw")
         self.content.bind("<Configure>", self.update_scroll_region)
         self.canvas.bind("<Configure>", self.resize_cards)
-        root.bind("<Button-4>", self.scroll)
-        root.bind("<Button-5>", self.scroll)
-        root.bind("<MouseWheel>", self.scroll)
 
-        load_chart = ("load", "Загрузка", GREEN, percent, (0, 100))
-        temp_chart = ("temp", "Температура", ORANGE, temperature, None)
-        self.cpu = MonitorCard(self.content, "Процессор", (
-            ("load", "Загрузка CPU"), ("temp", "Температура"), ("count", "Ядра / потоки"),
-        ), (load_chart, temp_chart))
-        self.cores = self.cpu.add_table("Логические процессоры", (
-            ("cpu", "CPU", 37), ("load", "Загрузка", 63), ("clock", "МГц", 65),
-            ("min", "Мин.", 64), ("max", "Макс.", 64),
+        load_chart = ("load", "load", GREEN, "percent", (0, 100))
+        temp_chart = ("temp", "temperature", ORANGE, "temperature", None)
+        self.overview = MonitorCard(self.content, "overview", (
+            ("cpu_load", "cpu_load"), ("gpu_load", "gpu_load"), ("ram", "ram_load"),
+            ("cpu_temp", "cpu_temp"), ("gpu_temp", "gpu_temp"), ("disk", "root_usage"),
+            ("receive", "receive_rate"), ("send", "send_rate"),
+        ), self)
+        set_text(self.overview.subtitle, self.text("overview_caption"))
+
+        self.cpu = MonitorCard(self.content, "cpu", (
+            ("load", "cpu_load"), ("temp", "temperature"), ("count", "cores_threads"),
+        ), self, (load_chart, temp_chart))
+        self.cores = self.cpu.add_table("logical_processors", (
+            ("cpu", "cpu_id", 37), ("load", "load", 90), ("clock", "mhz", 65),
+            ("min", "min", 58), ("max", "max", 58),
         ), height=4)
 
-        self.gpu = MonitorCard(self.content, "Видеокарта", (
-            ("load", "Загрузка GPU"), ("temp", "Температура"), ("clock", "Частота ядра"),
-            ("vram", "VRAM"), ("fan", "Вентиляторы"), ("memory_clock", "Частота памяти"),
-        ), (load_chart, temp_chart), on_select=self.render_current, selector_label="Карта")
+        self.gpu = MonitorCard(self.content, "gpu", (
+            ("load", "gpu_load"), ("temp", "temperature"), ("clock", "core_clock"),
+            ("vram", "vram"), ("vram_usage", "vram_usage"), ("fan", "fans"), ("memory_clock", "memory_clock"),
+        ), self, (load_chart, temp_chart), on_select=self.render_current, selector_label="card")
 
-        self.ram = MonitorCard(self.content, "Память", (
-            ("load", "Загрузка RAM"), ("used", "Занято / всего"), ("available", "Доступно"),
-            ("swap_load", "Загрузка SWAP"), ("swap", "Занято / всего SWAP"),
-        ), (
-            load_chart, ("swap_load", "SWAP", TEAL, percent, (0, 100)),
-        ))
+        self.ram = MonitorCard(self.content, "memory", (
+            ("load", "ram_load"), ("used", "used_total"), ("available", "free_memory"),
+            ("swap_load", "swap_load"), ("swap", "swap_used_total"),
+        ), self, (load_chart, ("swap_load", "swap", TEAL, "percent", (0, 100))))
 
-        self.disk = MonitorCard(self.content, "Накопители", (
-            ("temp", "Температура"), ("read", "Скорость чтения"), ("write", "Скорость записи"),
-            ("read_total", "Прочитано · все диски"), ("write_total", "Записано · все диски"),
-        ), (temp_chart,), on_select=self.render_current, selector_label="Диск")
-        self.filesystems = self.disk.add_table("Файловые системы", (
-            ("mount", "Точка монтирования", 147), ("total", "Всего", 80),
-            ("used", "Занято", 80), ("free", "Свободно", 80),
+        self.disk = MonitorCard(self.content, "storage", (
+            ("temp", "temperature"), ("read", "read_speed"), ("write", "write_speed"),
+            ("read_total", "read_total"), ("write_total", "write_total"),
+        ), self, (temp_chart,
+                  ("read", "read_speed", GREEN, "rate", None),
+                  ("write", "write_speed", TEAL, "rate", None)),
+            on_select=self.render_current, selector_label="disk")
+        self.filesystems = self.disk.add_table("filesystems", (
+            ("mount", "mount", 147), ("total", "total", 80),
+            ("used", "used", 88), ("free", "free", 72),
         ), height=3)
 
-        self.network = MonitorCard(self.content, "Сеть", (
-            ("receive", "Скорость приёма"), ("send", "Скорость передачи"),
-            ("receive_total", "Принято · вся сеть"), ("send_total", "Передано · вся сеть"),
-        ), (
-            ("receive", "Приём", GREEN, rate, None), ("send", "Передача", TEAL, rate, None),
-        ), on_select=self.render_current, selector_label="Интерфейс", automatic=True)
+        self.network = MonitorCard(self.content, "network", (
+            ("receive", "receive_rate"), ("send", "send_rate"),
+            ("receive_total", "receive_total"), ("send_total", "send_total"),
+        ), self, (
+            ("receive", "receive", GREEN, "rate", None), ("send", "send", TEAL, "rate", None),
+        ), on_select=self.render_current, selector_label="interface", automatic=True)
 
-        self.cards = (self.cpu, self.gpu, self.ram, self.disk, self.network)
+        self.cards = (self.overview, self.cpu, self.gpu, self.ram, self.disk, self.network)
         for row, card in enumerate(self.cards):
             card.grid(row=row, column=0, padx=4, pady=(0, 9), sticky="ew")
             card.on_expand = self.render_current
-            ttk.Button(navigation, text=card.title, style="Navigation.TButton", width=-1,
-                       command=lambda selected=card: self.show_card(selected)).pack(side="left", padx=(0, 4))
+            button = ttk.Button(self.navigation, textvariable=self.label_text(card.title),
+                                style="Navigation.TButton", width=-1,
+                                command=lambda selected=card: self.show_card(selected))
+            self.navigation_buttons.append(button)
+        self.arrange_navigation(root.winfo_reqwidth())
+        self.active_section = self.navigation_buttons[0]
+        self.active_section.configure(style="Active.Navigation.TButton")
+        self.bind_page_scroll(root)
         root.protocol("WM_DELETE_WINDOW", self.close_window)
-        self.collector = Thread(target=collect_in_background, args=(self.results, self.commands),
+        self.collector = Thread(target=collect_in_background, args=(self.results, self.commands, self.text),
                                 name="pcmonitoringlinux-sensors")
-        self.tray = Thread(target=run_tray, args=(self.tray_actions, self.tray_stopped),
+        self.tray = Thread(target=run_tray, args=(self.tray_actions, self.tray_stopped, self.text),
                            name="pcmonitoringlinux-tray")
         self.collector.start()
         self.tray.start()
         self.poll_id = root.after(150, self.poll)
 
+    def label_text(self, key):
+        if key not in self.translated_labels:
+            self.translated_labels[key] = tk.StringVar(self.root, self.text(key))
+        return self.translated_labels[key]
+
+    def update_status(self):
+        style = "Error.TLabel" if self.status_message == "sample_error" else "Status.TLabel"
+        self.status.configure(text=self.text(self.status_message, value=self.last_updated), style=style)
+
+    def update_intervals(self, selected):
+        self.refresh.configure(values=tuple(self.text("seconds", value=value) for value in self.intervals))
+        self.refresh.current(selected)
+
     def change_interval(self, event=None):
-        self.commands.put(int(self.refresh.get().split()[0]))
+        selected = self.refresh.current()
+        if selected >= 0:
+            self.commands.put(self.intervals[selected])
+
+    def change_language(self, event=None):
+        selected = self.language.current()
+        if selected < 0:
+            return
+        language = tuple(self.localization.languages)[selected]
+        if language == self.localization.language:
+            return
+        previous_unavailable = self.text("unavailable")
+        saved = self.localization.choose(language)
+        for key, label in self.translated_labels.items():
+            label.set(self.text(key))
+        self.update_status()
+        self.update_intervals(max(0, self.refresh.current()))
+        if saved:
+            self.settings_notice.pack_forget()
+        else:
+            set_text(self.settings_notice, self.text("settings_error"))
+            self.settings_notice.pack(fill="x", after=self.status)
+        for card in self.cards:
+            card.retranslate(previous_unavailable)
+            for chart in card.charts.values():
+                if chart.winfo_ismapped():
+                    chart.draw()
+        set_text(self.overview.subtitle, self.text("overview_caption"))
+        self.render_current()
+        if self.tray_translation is not None:
+            self.tray_translation()
+
+    def add_tooltip(self, widget, key):
+        timer = None
+        window = None
+
+        def show():
+            nonlocal timer, window
+            timer = None
+            window = tk.Toplevel(self.root)
+            window.wm_overrideredirect(True)
+            x = widget.winfo_rootx()
+            y = widget.winfo_rooty() + widget.winfo_height() + 5
+            window.wm_geometry(f"+{x}+{y}")
+            ttk.Label(window, textvariable=self.label_text(key), padding=(8, 5),
+                      style="Caption.TLabel", wraplength=250).pack()
+            window.update_idletasks()
+            right = self.root.winfo_rootx() + self.root.winfo_width()
+            window.wm_geometry(f"+{min(x, right - window.winfo_reqwidth())}+{y}")
+
+        def hide(event=None):
+            nonlocal timer, window
+            if timer is not None:
+                self.root.after_cancel(timer)
+                timer = None
+            if window is not None:
+                window.destroy()
+                window = None
+
+        def schedule(event):
+            nonlocal timer
+            hide()
+            timer = self.root.after(500, show)
+
+        widget.bind("<Enter>", schedule, add="+")
+        widget.bind("<Leave>", hide, add="+")
+        widget.bind("<Unmap>", hide, add="+")
+        widget.bind("<ButtonPress>", hide, add="+")
+
+    def arrange_navigation(self, width):
+        columns = 6 if width >= 725 else 3
+        if columns == self.navigation_columns:
+            return
+        self.navigation_columns = columns
+        for column in range(6):
+            active = column < columns
+            self.navigation.columnconfigure(column, weight=int(active), uniform="navigation" if active else "")
+        for index, button in enumerate(self.navigation_buttons):
+            row, column = divmod(index, columns)
+            button.grid(row=row, column=column, sticky="ew", padx=(0, 4), pady=(0, 3))
 
     def show_card(self, card):
         if card.collapsed:
@@ -816,9 +1093,18 @@ class Dashboard:
         if region and region[3] > region[1]:
             self.canvas.yview_moveto(card.winfo_y() / (region[3] - region[1]))
         card.toggle_button.focus_set()
+        self.active_section.configure(style="Navigation.TButton")
+        self.active_section = self.navigation_buttons[self.cards.index(card)]
+        self.active_section.configure(style="Active.Navigation.TButton")
 
     def resize_cards(self, event):
         self.canvas.itemconfigure(self.content_window, width=event.width)
+        self.arrange_navigation(event.width)
+        wide_header = event.width >= 640
+        if wide_header != self.wide_header:
+            self.wide_header = wide_header
+            self.controls.grid(row=0 if wide_header else 1, column=1 if wide_header else 0,
+                               columnspan=1 if wide_header else 2, pady=0 if wide_header else (5, 0))
         wide = event.width >= 780
         if wide == self.wide_cards:
             return
@@ -829,11 +1115,26 @@ class Dashboard:
     def update_scroll_region(self, event=None):
         self.canvas.configure(scrollregion=self.canvas.bbox("all"))
 
+    def bind_page_scroll(self, root):
+        # Собственный тег идёт первым и предотвращает прокрутку таблицы классом Treeview.
+        tag = "PCMonitoringLinuxPageScroll"
+        for sequence in ("<Button-4>", "<Button-5>", "<MouseWheel>"):
+            root.bind_class(tag, sequence, self.scroll)
+        widgets = [root]
+        while widgets:
+            widget = widgets.pop()
+            widget.bindtags((tag, *widget.bindtags()))
+            widgets.extend(widget.winfo_children())
+
     def scroll(self, event):
-        if isinstance(event.widget, (ttk.Treeview, ttk.Combobox, ttk.Scrollbar)):
-            return
-        direction = -1 if event.num == 4 or event.delta > 0 else 1
-        self.canvas.yview_scroll(direction * 3, "units")
+        if event.num in (4, 5):
+            steps = -1 if event.num == 4 else 1
+        elif event.delta:
+            steps = (-1 if event.delta > 0 else 1) * max(1, abs(event.delta) // 120)
+        else:
+            return "break"
+        self.canvas.yview_scroll(steps * 3, "units")
+        return "break"
 
     def poll(self):
         self.poll_id = None
@@ -842,7 +1143,9 @@ class Dashboard:
                 action = self.tray_actions.get_nowait()
             except Empty:
                 break
-            if action == "exit":
+            if callable(action):
+                self.tray_translation = action
+            elif action == "exit":
                 self.close()
                 return
             if action == "show":
@@ -862,7 +1165,7 @@ class Dashboard:
             pass
         else:
             if data is None:
-                self.status.configure(text="Ошибка сбора · повторяем", style="Error.TLabel")
+                self.status_message = "sample_error"
             else:
                 self.hardware = hardware
                 self.data = data
@@ -870,7 +1173,9 @@ class Dashboard:
                 self.record(data, timestamp)
                 if self.root.state() != "withdrawn":
                     self.render_current()
-                self.status.configure(text=f"Обновлено в {sampled_at:%H:%M:%S}", style="Status.TLabel")
+                self.status_message = "updated"
+                self.last_updated = f"{sampled_at:%H:%M:%S}"
+            self.update_status()
         self.poll_id = self.root.after(150, self.poll)
 
     def record(self, data, timestamp):
@@ -888,6 +1193,21 @@ class Dashboard:
         for index, load in enumerate(data["cpu_usage"] or ()):
             values[index] = load
 
+        for disk in self.hardware["storage_devices"]:
+            name = disk["name"]
+            speeds = data["disk_speeds"].get(name, {})
+            for operation in ("read", "write"):
+                values["disk", name, operation] = speeds.get(operation)
+
+        addresses = self.hardware["gpu_addresses"]
+        for address in addresses:
+            gpu = data["gpu_data"].get(address, {})
+            gpu_temperature = gpu.get("temperature")
+            if gpu_temperature is None and len(addresses) == 1:
+                gpu_temperature = data["gpu_temperature"]
+            values["gpu", address, "temperature"] = gpu_temperature
+            values["gpu", address, "load"] = gpu.get("load")
+
         # Сохраняем историю только для показателей с доступными сейчас или ранее данными.
         for key in self.series.keys() - values.keys():
             del self.series[key]
@@ -898,10 +1218,10 @@ class Dashboard:
                 self.series[key].add(timestamp, value)
 
     def show_series(self, card, key, series, formatter):
-        current = formatter(series.current) if series is not None else EMPTY
+        current = formatter(series.current) if series is not None else self.text("unavailable")
         extrema = ""
         if series is not None and series.minimum is not None:
-            extrema = f"мин {formatter(series.minimum)} · макс {formatter(series.maximum)}"
+            extrema = self.text("extrema", minimum=formatter(series.minimum), maximum=formatter(series.maximum))
         card.show(key, current, extrema)
         if key in card.charts:
             card.charts[key].update_series(series, self.timestamp)
@@ -913,24 +1233,42 @@ class Dashboard:
         hardware = self.hardware
         motherboard = " ".join(part for part in (hardware["motherboard_vendor"], hardware["motherboard_name"]) if part)
         bios = " ".join(part for part in (hardware["bios_vendor"], hardware["bios_version"]) if part)
-        details = (known(hardware["os_name"]), f"Ядро {known(hardware['kernel_version'])}",
+        details = (self.formats.known(hardware["os_name"]),
+                   self.text("kernel", value=self.formats.known(hardware["kernel_version"])),
                    hardware["computer_name"], hardware["system_architecture"],
-                   f"Плата {motherboard}" if motherboard else "",
-                   f"BIOS {bios}" if bios else "", f"Время работы {EMPTY}")
+                   self.text("board", value=motherboard) if motherboard else "",
+                   f"BIOS {bios}" if bios else "", self.text("uptime", value=self.formats.uptime(self.data["uptime"])))
         set_text(self.system, " · ".join(detail for detail in details if detail))
 
-        for card, render in ((self.cpu, self.render_cpu), (self.gpu, self.render_gpu),
-                             (self.ram, self.render_ram), (self.disk, self.render_disk),
-                             (self.network, self.render_network)):
+        for card, render in ((self.overview, self.render_overview), (self.cpu, self.render_cpu),
+                             (self.gpu, self.render_gpu), (self.ram, self.render_ram),
+                             (self.disk, self.render_disk), (self.network, self.render_network)):
             if not card.collapsed:
                 render()
 
+    def render_overview(self):
+        data = self.data
+        formats = self.formats
+        for key, value, formatter in (
+            ("cpu_load", data["cpu_total_usage"], formats.percent),
+            ("gpu_load", data["gpu_load"], formats.percent),
+            ("ram", data["ram_usage"], formats.percent),
+            ("cpu_temp", data["cpu_temperature"], formats.temperature),
+            ("gpu_temp", data["gpu_temperature"] if len(self.hardware["gpu_names"]) == 1 else None,
+             formats.temperature),
+            ("disk", data["disk_usage"], formats.percent),
+            ("receive", data["network_download_speed"], formats.rate),
+            ("send", data["network_upload_speed"], formats.rate),
+        ):
+            self.overview.show(key, formatter(value))
+
     def render_cpu(self):
         data = self.data
-        set_text(self.cpu.subtitle, known(self.hardware["cpu_name"]))
-        self.cpu.show("count", f"{number(data['cpu_cores'])} / {number(data['cpu_threads'])}")
-        self.show_series(self.cpu, "load", self.series.get("cpu_load"), percent)
-        self.show_series(self.cpu, "temp", self.series.get("cpu_temp"), temperature)
+        formats = self.formats
+        set_text(self.cpu.subtitle, formats.known(self.hardware["cpu_name"]))
+        self.cpu.show("count", f"{formats.number(data['cpu_cores'])} / {formats.number(data['cpu_threads'])}")
+        self.show_series(self.cpu, "load", self.series.get("cpu_load"), formats.percent)
+        self.show_series(self.cpu, "temp", self.series.get("cpu_temp"), formats.temperature)
         loads = data["cpu_usage"] or ()
         frequencies = data["cpu_frequency"] or ()
         rows = {}
@@ -938,73 +1276,85 @@ class Dashboard:
             name = str(index)
             load = self.series.get(index)
             rows[name] = (
-                name, percent(load.current if load else None),
-                number(frequencies[index].current if index < len(frequencies) else None),
-                percent(load.minimum if load else None), percent(load.maximum if load else None),
+                name, formats.percent(load.current if load else None),
+                formats.number(frequencies[index].current if index < len(frequencies) else None),
+                formats.percent(load.minimum if load else None), formats.percent(load.maximum if load else None),
             )
         sync_table(self.cores, rows)
 
     def render_ram(self):
         data = self.data
-        set_text(self.ram.subtitle, "Оперативная память и подкачка")
-        self.ram.show("used", used_total(data["ram_used"], data["ram_total"]))
-        self.ram.show("available", number(data["ram_available"], " ГиБ", 1))
-        self.ram.show("swap", used_total(data["swap_used"], data["swap_total"]))
-        self.show_series(self.ram, "load", self.series.get("ram_load"), percent)
-        self.show_series(self.ram, "swap_load", self.series.get("swap_load"), percent)
+        formats = self.formats
+        set_text(self.ram.subtitle, self.text("memory_caption"))
+        self.ram.show("used", formats.used_total(data["ram_used"], data["ram_total"]))
+        self.ram.show("available", formats.gib(data["ram_available"]))
+        self.ram.show("swap", formats.used_total(data["swap_used"], data["swap_total"]))
+        self.show_series(self.ram, "load", self.series.get("ram_load"), formats.percent)
+        self.show_series(self.ram, "swap_load", self.series.get("swap_load"), formats.percent)
 
     def render_gpu(self):
         names = self.hardware["gpu_names"]
-        # Номер в списке позволяет вручную выбрать даже две карты с одинаковыми именами.
-        choices = {f"GPU {index}": name for index, name in enumerate(names, start=1)}
+        addresses = self.hardware["gpu_addresses"]
+        choices = {f"GPU {index}": (name, address)
+                   for index, (name, address) in enumerate(zip(names, addresses), start=1)}
         selected = self.gpu.select_device(choices)
-        subtitle = choices.get(selected, EMPTY)
-        gpu_load = self.series.get("gpu_load")
-        if len(choices) > 1 and gpu_load is not None and gpu_load.current is not None:
-            subtitle += "\nЗагрузка — первый доступный датчик GPU"
+        subtitle, address = choices.get(selected, (self.text("unavailable"), None))
         set_text(self.gpu.subtitle, subtitle)
-        # Исходный замер возвращает одну температуру без связи с PCI-адресом.
-        sensor = self.series.get("gpu_temp") if len(choices) == 1 else None
-        self.show_series(self.gpu, "temp", sensor, temperature)
-        self.show_series(self.gpu, "load", gpu_load, percent)
+
+        formats = self.formats
+        gpu = self.data["gpu_data"].get(address, {})
+        temp_series = self.series.get(("gpu", address, "temperature"))
+        load_series = self.series.get(("gpu", address, "load"))
+        if not choices:
+            load_series = self.series.get("gpu_load")
+        self.show_series(self.gpu, "temp", temp_series, formats.temperature)
+        self.show_series(self.gpu, "load", load_series, formats.percent)
+
+        mhz = " " + self.text("mhz")
+        self.gpu.show("clock", formats.number(gpu.get("core_clock"), mhz))
+        self.gpu.show("memory_clock", formats.number(gpu.get("memory_clock"), mhz))
+        vram_used, vram_total = gpu.get("vram_used"), gpu.get("vram_total")
+        self.gpu.show("vram", formats.used_total(
+            vram_used / 1024**3 if vram_used is not None else None,
+            vram_total / 1024**3 if vram_total is not None else None,
+        ))
+        self.gpu.show("vram_usage", formats.percent(gpu.get("vram_usage")))
+        self.gpu.show("fan", formats.number(gpu.get("fan_rpm"), " " + self.text("rpm")))
 
     def render_disk(self):
         data = self.data
+        formats = self.formats
+        unavailable = self.text("unavailable")
         choices = {disk["name"]: disk for disk in self.hardware["storage_devices"]}
         selected = self.disk.select_device(choices)
         disk = choices.get(selected, {})
         set_text(self.disk.subtitle, " · ".join(
             part for part in (disk.get("model") or selected, disk.get("type"),
-                              volume(disk["size"]) if disk.get("size") is not None else "") if part
-        ) or EMPTY)
+                              formats.volume(disk["size"]) if disk.get("size") is not None else "") if part
+        ) or unavailable)
         # Показываем температуру только там, где единственный NVMe можно определить по списку дисков.
         nvme = [name for name, info in choices.items() if info["type"] == "NVMe SSD"]
         sensor = self.series.get("nvme_temp") if nvme == [selected] else None
-        self.show_series(self.disk, "temp", sensor, temperature)
-        self.disk.show("read_total", volume(data["disk_read"]))
-        self.disk.show("write_total", volume(data["disk_write"]))
-        rows = {partition.mountpoint: (partition.mountpoint, EMPTY, EMPTY, EMPTY)
+        self.show_series(self.disk, "temp", sensor, formats.temperature)
+        for operation in ("read", "write"):
+            self.show_series(self.disk, operation, self.series.get(("disk", selected, operation)), formats.rate)
+        self.disk.show("read_total", formats.volume(data["disk_read"]))
+        self.disk.show("write_total", formats.volume(data["disk_write"]))
+        rows = {partition.mountpoint: (partition.mountpoint, unavailable, unavailable, unavailable)
                 for partition in data["disk_partitions"]}
-        rows["/"] = ("/", *(number(data[key], " ГиБ", 1) for key in ("disk_total", "disk_used", "disk_free")))
+        rows["/"] = ("/", formats.gib(data["disk_total"]), formats.gib(data["disk_used"]), formats.gib(data["disk_free"]))
         sync_table(self.filesystems, rows)
 
     def render_network(self):
         data = self.data
+        formats = self.formats
         names = sorted(data["network_interfaces"].keys() | data["network_stats"].keys())
         interface = self.network.select_device(names, preferred_network(data))
-        set_text(self.network.subtitle, interface or EMPTY)
-        self.network.show("receive_total", volume(data["network_received"]))
-        self.network.show("send_total", volume(data["network_sent"]))
-        self.show_series(
-        self.network, 
-        "receive",
-        self.series.get("network_download"), rate
-    )
-
-        self.show_series(
-            self.network, "send",
-            self.series.get("network_upload"), rate
-        )
+        set_text(self.network.subtitle, interface or self.text("unavailable"))
+        self.network.show("receive_total", formats.volume(data["network_received"]))
+        self.network.show("send_total", formats.volume(data["network_sent"]))
+        self.show_series(self.network, "receive", self.series.get("network_download"), formats.rate)
+        self.show_series(self.network, "send", self.series.get("network_upload"), formats.rate)
 
     def show_window(self):
         self.root.deiconify()
@@ -1061,4 +1411,4 @@ if __name__ == "__main__":
     try:
         run()
     except tk.TclError as error:
-        raise SystemExit(f"Не удалось запустить Tk: {error}") from None
+        raise SystemExit(f"{Localization().text('tk_start_error')}: {error}") from None
