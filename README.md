@@ -108,6 +108,11 @@ The checkout and language preference stay in place. If you used custom installat
 - **Storage measurements have different scopes.** Space usage refers to the root filesystem (`/`), cumulative read and write totals combine all drives, and live rates refer to the selected drive. Rates need two valid samples.
 - **Chart history is kept in memory** and starts over when the application restarts.
 
+## License
+
+This project is licensed under the MIT License.
+See the [LICENSE](LICENSE) file for details.
+
 ## Русский
 
 PCMonitoringLinux — приложение для мониторинга системных ресурсов Linux в реальном времени, разработанное на Python и Tkinter. В одном окне собраны показатели процессора, видеокарты, памяти, накопителей и сети.
@@ -213,3 +218,8 @@ git pull --ff-only
 - **Скорости и объёмы трафика рассчитываются по всей системе.** Выбор интерфейса меняет отображаемый интерфейс. Графики продолжают использовать суммарные счётчики. Для расчёта скорости нужны два действительных замера. До их получения или при недоступности счётчиков отображается нулевая скорость.
 - **У показателей накопителей разный охват.** Данные об использовании места относятся к корневой файловой системе (`/`), объёмы чтения и записи суммируются по всем накопителям, а текущие скорости относятся к выбранному диску. Для расчёта скоростей нужны два действительных замера.
 - **История графиков хранится в памяти** и начинается заново после перезапуска приложения.
+
+## Лицензия
+
+Проект распространяется под лицензией MIT.
+Подробности в файле [LICENSE](LICENSE).
